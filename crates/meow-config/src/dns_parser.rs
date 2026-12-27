@@ -2,7 +2,9 @@ use crate::raw::{RawConfig, RawHosts};
 use crate::rule_provider::RuleProvider;
 use crate::DnsConfig;
 use meow_common::DnsMode;
-use meow_dns::fakeip::{DomainMatcher, FileStore, MemoryStore, Pool, Skipper, SkipperMode, Store};
+use meow_dns::fakeip::{
+    DomainMatcher, FileStore, MemoryStore, Pool, Skipper, SkipperMode, SkipperRule, Store,
+};
 use meow_dns::resolver::{
     FallbackFilter, HostEntry, NameserverPolicy, NameserverPolicyMatcher, PolicyEntry,
 };
@@ -645,7 +647,14 @@ fn build_fakeip_skipper(
     strict: bool,
 ) -> Result<Skipper, anyhow::Error> {
     let patterns = dns.fake_ip_filter.as_deref().unwrap_or(&[]);
-    let skipper_mode = match dns.fake_ip_filter_mode.as_deref() {
+    let mode_norm = dns
+        .fake_ip_filter_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let skipper_mode = match mode_norm.as_deref() {
+        Some("rule") | Some("rule-match") => {
+            return build_fakeip_rule_skipper(patterns, geosite, rule_providers, strict);
+        }
         Some("whitelist") | Some("white-list") => SkipperMode::WhiteList,
         Some("blacklist") | Some("black-list") | None => SkipperMode::BlackList,
         Some(other) => {
@@ -794,6 +803,236 @@ fn build_fakeip_skipper(
         skipper_mode,
         matchers,
     ))
+}
+
+fn parse_fakeip_rule_action(action: &str) -> Option<bool> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "real-ip" => Some(true),
+        "fake-ip" => Some(false),
+        _ => None,
+    }
+}
+
+/// Build an ordered-rule fake-IP skipper (`fake-ip-filter-mode: rule`) matching
+/// Mihomo's `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-WILDCARD`,
+/// `GEOSITE`, `RULE-SET`, and `MATCH` rules with `fake-ip` / `real-ip` actions.
+fn build_fakeip_rule_skipper(
+    entries: &[String],
+    geosite: Option<&Arc<meow_rules::geosite::GeositeDB>>,
+    rule_providers: &HashMap<String, Arc<RuleProvider>>,
+    strict: bool,
+) -> Result<Skipper, anyhow::Error> {
+    let mut rules = Vec::with_capacity(entries.len());
+    let mut warned_missing_geosite = false;
+
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        let kind = parts[0].to_ascii_uppercase();
+
+        if kind == "MATCH" {
+            let Some(skip) = parts.get(1).and_then(|a| parse_fakeip_rule_action(a)) else {
+                if strict {
+                    anyhow::bail!(
+                        "dns.fake-ip-filter (rule mode): invalid MATCH rule '{raw}' \
+                         (expected 'MATCH,fake-ip' or 'MATCH,real-ip')"
+                    );
+                }
+                warn!("dns.fake-ip-filter (rule mode): invalid MATCH rule '{raw}'; skipping");
+                continue;
+            };
+            rules.push(SkipperRule {
+                matcher: Arc::new(|_| true),
+                skip,
+            });
+            continue;
+        }
+
+        if parts.len() < 3 {
+            if strict {
+                anyhow::bail!(
+                    "dns.fake-ip-filter (rule mode): invalid rule '{raw}' \
+                     (expected 'TYPE,PAYLOAD,fake-ip|real-ip')"
+                );
+            }
+            warn!("dns.fake-ip-filter (rule mode): invalid rule '{raw}'; skipping");
+            continue;
+        }
+        let payload = parts[1];
+        let Some(skip) = parse_fakeip_rule_action(parts[2]) else {
+            if strict {
+                anyhow::bail!(
+                    "dns.fake-ip-filter (rule mode): invalid action '{}' in '{raw}' \
+                     (expected 'fake-ip' or 'real-ip')",
+                    parts[2]
+                );
+            }
+            warn!(
+                "dns.fake-ip-filter (rule mode): invalid action '{}' in '{raw}'; skipping",
+                parts[2]
+            );
+            continue;
+        };
+
+        match kind.as_str() {
+            "DOMAIN" => {
+                let target = payload.trim_end_matches('.').to_ascii_lowercase();
+                if target.is_empty() {
+                    if strict {
+                        anyhow::bail!("dns.fake-ip-filter (rule mode): empty DOMAIN in '{raw}'");
+                    }
+                    continue;
+                }
+                rules.push(SkipperRule {
+                    matcher: Arc::new(move |domain: &str| domain == target),
+                    skip,
+                });
+            }
+            "DOMAIN-SUFFIX" => {
+                let suffix = payload
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if suffix.is_empty() {
+                    if strict {
+                        anyhow::bail!(
+                            "dns.fake-ip-filter (rule mode): empty DOMAIN-SUFFIX in '{raw}'"
+                        );
+                    }
+                    continue;
+                }
+                let dot_suffix = format!(".{suffix}");
+                rules.push(SkipperRule {
+                    matcher: Arc::new(move |domain: &str| {
+                        domain == suffix || domain.ends_with(&dot_suffix)
+                    }),
+                    skip,
+                });
+            }
+            "DOMAIN-KEYWORD" => {
+                let keyword = payload.to_ascii_lowercase();
+                if keyword.is_empty() {
+                    if strict {
+                        anyhow::bail!(
+                            "dns.fake-ip-filter (rule mode): empty DOMAIN-KEYWORD in '{raw}'"
+                        );
+                    }
+                    continue;
+                }
+                rules.push(SkipperRule {
+                    matcher: Arc::new(move |domain: &str| domain.contains(&keyword)),
+                    skip,
+                });
+            }
+            "DOMAIN-WILDCARD" => {
+                if payload == "+.*" {
+                    rules.push(SkipperRule {
+                        matcher: Arc::new(|_| true),
+                        skip,
+                    });
+                    continue;
+                }
+                let mut trie: DomainTrie<()> = DomainTrie::new();
+                if !trie.insert(payload, ()) {
+                    if strict {
+                        anyhow::bail!(
+                            "dns.fake-ip-filter (rule mode): invalid DOMAIN-WILDCARD '{payload}'"
+                        );
+                    }
+                    warn!(
+                        "dns.fake-ip-filter (rule mode): invalid DOMAIN-WILDCARD '{payload}'; skipping"
+                    );
+                    continue;
+                }
+                trie.seal();
+                rules.push(SkipperRule {
+                    matcher: Arc::new(move |domain: &str| trie.search(domain).is_some()),
+                    skip,
+                });
+            }
+            "GEOSITE" => {
+                let category = payload.trim();
+                let base = category.split('@').next().unwrap_or("").trim();
+                if base.is_empty() {
+                    if strict {
+                        anyhow::bail!(
+                            "dns.fake-ip-filter (rule mode): empty GEOSITE category in '{raw}'"
+                        );
+                    }
+                    warn!("dns.fake-ip-filter (rule mode): empty GEOSITE category in '{raw}'; skipping");
+                    continue;
+                }
+                let Some(db) = geosite else {
+                    if strict {
+                        anyhow::bail!(
+                            "dns.fake-ip-filter (rule mode): 'GEOSITE,{category}' requires a loaded \
+                             geosite DB (strict mode)"
+                        );
+                    }
+                    if !warned_missing_geosite {
+                        warn!(
+                            "dns.fake-ip-filter (rule mode): GEOSITE rules require a loaded \
+                             geosite DB; skipping"
+                        );
+                        warned_missing_geosite = true;
+                    }
+                    continue;
+                };
+                let category_lower = category.to_ascii_lowercase();
+                let Some(keys) = db.resolve_keys(&category_lower) else {
+                    continue;
+                };
+                let db = Arc::clone(db);
+                rules.push(SkipperRule {
+                    matcher: Arc::new(move |domain: &str| {
+                        keys.iter().all(|key| db.lookup_resolved(key, domain))
+                    }),
+                    skip,
+                });
+            }
+            "RULE-SET" => {
+                let name = payload.trim();
+                let provider = rule_providers.get(name).ok_or_else(|| {
+                    anyhow::anyhow!("dns.fake-ip-filter (rule mode): not found rule-set: {name}")
+                })?;
+                match provider.behavior {
+                    RuleSetBehavior::IpCidr => {
+                        anyhow::bail!(
+                            "dns.fake-ip-filter (rule mode): rule-set '{name}' behavior is IpCidr, \
+                             expected domain or classical"
+                        );
+                    }
+                    RuleSetBehavior::Classical => {
+                        warn!(
+                            "dns.fake-ip-filter (rule mode): rule-set '{name}' is classical; \
+                             only domain rules within it will be matched"
+                        );
+                    }
+                    RuleSetBehavior::Domain => {}
+                }
+                let provider = Arc::clone(provider);
+                rules.push(SkipperRule {
+                    matcher: Arc::new(move |domain: &str| provider.matches_domain(domain)),
+                    skip,
+                });
+            }
+            other => {
+                if strict {
+                    anyhow::bail!(
+                        "dns.fake-ip-filter (rule mode): unsupported rule type '{other}' in '{raw}'"
+                    );
+                }
+                warn!(
+                    "dns.fake-ip-filter (rule mode): unsupported rule type '{other}' in '{raw}'; skipping"
+                );
+            }
+        }
+    }
+
+    Ok(Skipper::from_rules(rules))
 }
 
 async fn install_fakeip(
@@ -6631,5 +6870,53 @@ dns:
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_mode_rule_respects_order_and_actions() {
+        let yaml = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: [223.5.5.5]
+  fake-ip-filter-mode: rule
+  fake-ip-filter:
+    - DOMAIN,qyapi.weixin.qq.com,fake-ip
+    - DOMAIN-SUFFIX,gvt2.com,fake-ip
+    - RULE-SET,cn-dom,real-ip
+    - DOMAIN-SUFFIX,qq.com,real-ip
+    - DOMAIN-KEYWORD,internal,real-ip
+    - DOMAIN-WILDCARD,+.lan,real-ip
+    - MATCH,fake-ip
+"#;
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let providers = inline_rule_providers(&[(
+            "cn-dom",
+            "domain",
+            vec!["+.baidu.com".to_string(), "+.qq.com".to_string()],
+        )]);
+        let parsed = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &providers,
+            None,
+        )
+        .await
+        .unwrap();
+        let resolver = parsed.resolver;
+        // Exceptions placed before RULE-SET,cn-dom,real-ip stay fake-ip:
+        assert!(resolver.fake_ip_active_for("qyapi.weixin.qq.com"));
+        assert!(resolver.fake_ip_active_for("beacons.gvt2.com"));
+        // Domains covered by RULE-SET / DOMAIN-SUFFIX / KEYWORD / WILDCARD -> real-ip:
+        assert!(!resolver.fake_ip_active_for("www.baidu.com"));
+        assert!(!resolver.fake_ip_active_for("weixin.qq.com"));
+        assert!(!resolver.fake_ip_active_for("qq.com"));
+        assert!(!resolver.fake_ip_active_for("svc.internal.corp"));
+        assert!(!resolver.fake_ip_active_for("router.lan"));
+        // Fallthrough MATCH,fake-ip:
+        assert!(resolver.fake_ip_active_for("google.com"));
     }
 }

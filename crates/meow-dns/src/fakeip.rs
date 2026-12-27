@@ -742,18 +742,27 @@ fn contained_in_range(ip: IpAddr, first: IpAddr, last: IpAddr) -> bool {
 // ----------------------------------------------------------------------------
 
 /// Filter mode: BlackList (default) bypasses fake-ip when the host matches;
-/// WhiteList bypasses when it does NOT match.
+/// WhiteList bypasses when it does NOT match; Rule evaluates ordered rules
+/// returning `real-ip` (skip) or `fake-ip` (no skip) on first match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SkipperMode {
     #[default]
     BlackList,
     WhiteList,
+    Rule,
 }
 
 /// Predicate for one `rule-set:` / `geosite:` entry in `fake-ip-filter`.
 /// Holds the provider/DB handle itself so refreshes are observed without
 /// rebuilding the skipper.
 pub type DomainMatcher = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// One ordered rule in `fake-ip-filter-mode: rule`: when `matcher` hits,
+/// `skip == true` yields `real-ip` and `skip == false` yields `fake-ip`.
+pub struct SkipperRule {
+    pub matcher: DomainMatcher,
+    pub skip: bool,
+}
 
 /// Decides whether a hostname should bypass fake-IP synthesis and resolve
 /// normally instead.
@@ -762,6 +771,8 @@ pub struct Skipper {
     /// Domain-set matchers (`rule-set:` / `geosite:`) evaluated alongside
     /// the trie; any match counts as a filter match.
     matchers: Vec<DomainMatcher>,
+    /// Ordered rules evaluated first-match-wins when `mode == SkipperMode::Rule`.
+    rules: Vec<SkipperRule>,
     mode: SkipperMode,
     /// `+.*` covers any single-label apex and all its subdomains.
     match_all: bool,
@@ -823,8 +834,26 @@ impl Skipper {
         Self {
             trie,
             matchers,
+            rules: Vec::new(),
             mode,
             match_all,
+            empty,
+        }
+    }
+
+    /// Build an ordered-rule skipper (`fake-ip-filter-mode: rule`). Rules are
+    /// evaluated in order; the first matching rule decides `real-ip` (`skip`)
+    /// vs `fake-ip` (`!skip`). Unmatched hosts default to `fake-ip` (`false`).
+    pub fn from_rules(rules: Vec<SkipperRule>) -> Self {
+        let mut trie: DomainTrie<()> = DomainTrie::new();
+        trie.seal();
+        let empty = rules.is_empty();
+        Self {
+            trie,
+            matchers: Vec::new(),
+            rules,
+            mode: SkipperMode::Rule,
+            match_all: false,
             empty,
         }
     }
@@ -842,12 +871,22 @@ impl Skipper {
         if host.is_empty() {
             return matches!(self.mode, SkipperMode::WhiteList);
         }
+        if self.mode == SkipperMode::Rule {
+            let lower = host.to_ascii_lowercase();
+            for rule in &self.rules {
+                if (rule.matcher)(&lower) {
+                    return rule.skip;
+                }
+            }
+            return false;
+        }
         let matched = self.match_all
             || self.trie.search(host).is_some()
             || self.matchers.iter().any(|matcher| matcher(host));
         match self.mode {
             SkipperMode::BlackList => matched,
             SkipperMode::WhiteList => !matched,
+            SkipperMode::Rule => unreachable!(),
         }
     }
 }
@@ -1390,6 +1429,31 @@ mod tests {
         assert_eq!(gw, IpAddr::V4(Ipv4Addr::new(255, 255, 255, 249)));
         assert_eq!(first, IpAddr::V4(Ipv4Addr::new(255, 255, 255, 252)));
         assert_eq!(last, IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)));
+    }
+
+    #[test]
+    fn rule_mode_skipper_evaluates_first_match_in_order() {
+        let skipper = Skipper::from_rules(vec![
+            SkipperRule {
+                matcher: Arc::new(|d| d == "qyapi.weixin.qq.com"),
+                skip: false, // fake-ip exception before broader qq.com real-ip
+            },
+            SkipperRule {
+                matcher: Arc::new(|d| d == "qq.com" || d.ends_with(".qq.com")),
+                skip: true, // real-ip
+            },
+            SkipperRule {
+                matcher: Arc::new(|_| true),
+                skip: false, // MATCH,fake-ip
+            },
+        ]);
+
+        assert!(!skipper.should_skip("qyapi.weixin.qq.com"));
+        assert!(!skipper.should_skip("QYAPI.WEIXIN.QQ.COM."));
+        assert!(skipper.should_skip("weixin.qq.com"));
+        assert!(skipper.should_skip("qq.com"));
+        assert!(!skipper.should_skip("example.com"));
+        assert!(!skipper.should_skip(""));
     }
 
     fn tempdir() -> PathBuf {
