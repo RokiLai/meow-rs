@@ -8,6 +8,88 @@ use super::*;
 mod unit_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn global_order_leaves_a_static_global_outbound_alone() {
+        let state = super::outbound_flush_tests::state_from_config(
+            "proxies:\n  - {name: GLOBAL, type: http, server: 127.0.0.1, port: 8888}\n",
+        );
+        let route = state.tunnel.route_snapshot();
+        let info = ProxyInfo::for_route(&state, &route.proxies["GLOBAL"], "");
+        assert_eq!(info.name, "GLOBAL");
+        assert!(info.all.is_none());
+    }
+
+    #[tokio::test]
+    async fn global_order_matches_yaml_without_changing_selection() {
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        let state = super::outbound_flush_tests::state_from_config(
+            r#"
+proxy-groups:
+  - {name: Zebra, type: select, proxies: [DIRECT, REJECT]}
+  - {name: Alpha, type: select, proxies: [DIRECT, REJECT]}
+  - {name: Middle, type: select, proxies: [DIRECT, REJECT]}
+rules:
+  - MATCH,Middle
+"#,
+        );
+        let route = state.tunnel.route_snapshot();
+        let global = &route.proxies["GLOBAL"];
+        let before = global.members().unwrap();
+        for expected in ["Middle", "Alpha"] {
+            if expected == "Alpha" {
+                global.selection().unwrap().set(expected).await.unwrap();
+            }
+            for path in ["/proxies", "/proxies/GLOBAL", "/group", "/group/GLOBAL"] {
+                let response = create_router(Arc::clone(&state))
+                    .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let info = body.pointer("/proxies/GLOBAL").unwrap_or(&body);
+                assert_eq!(info["now"], expected);
+                let names: Vec<_> = info["all"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|name| matches!(*name, "Zebra" | "Alpha" | "Middle"))
+                    .collect();
+                assert_eq!(names, ["Zebra", "Alpha", "Middle"]);
+                assert_eq!(global.members().unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn global_order_only_moves_configured_groups_in_existing_slots() {
+        let groups = ["Zebra", "Missing", "Alpha", "Middle"].map(|name| RawProxyGroup {
+            name: name.into(),
+            ..Default::default()
+        });
+        let mut members = ["Middle", "DIRECT", "Alpha", "leaf", "Zebra"].map(String::from);
+        order_global_groups(&mut members, &groups);
+        assert_eq!(members, ["Zebra", "DIRECT", "Alpha", "leaf", "Middle"]);
+        order_global_groups(&mut members, &groups[2..]);
+        assert_eq!(members, ["Zebra", "DIRECT", "Alpha", "leaf", "Middle"]);
+    }
+
+    #[test]
+    fn global_order_preserves_explicit_global_and_empty_config() {
+        let groups = ["Beta", "GLOBAL", "Alpha"].map(|name| RawProxyGroup {
+            name: name.into(),
+            ..Default::default()
+        });
+        let mut members = ["Alpha", "Beta"].map(String::from);
+        order_global_groups(&mut members, &groups);
+        assert_eq!(members, ["Alpha", "Beta"]);
+        order_global_groups(&mut members, &[]);
+        assert_eq!(members, ["Alpha", "Beta"]);
+    }
+
     #[test]
     fn connections_interval_rejects_zero_and_garbage() {
         // `0` and non-numeric input stay a 400 at the handler — the parser
@@ -753,6 +835,10 @@ mod outbound_flush_tests {
     use meow_common::ProxyAdapter as _;
 
     fn test_state() -> Arc<AppState> {
+        state_from_config("mode: rule\nrules:\n  - MATCH,DIRECT\n")
+    }
+
+    pub(super) fn state_from_config(config: &str) -> Arc<AppState> {
         let resolver = Arc::new(meow_dns::Resolver::new(
             vec![],
             vec![],
@@ -762,7 +848,7 @@ mod outbound_flush_tests {
             true,
         ));
         let tunnel = Tunnel::new(resolver);
-        let raw = meow_config::parse_raw_yaml("mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        let raw = meow_config::parse_raw_yaml(config).unwrap();
         let meow_config::RebuildResult {
             proxies,
             rules,

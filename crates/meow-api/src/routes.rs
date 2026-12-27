@@ -862,7 +862,44 @@ struct ProxyInfo {
     icon: Option<String>,
 }
 
+/// Dashboards infer group order from GLOBAL.all. Reorder only group slots in
+/// the response copy: the selector relies on its first member for routing.
+fn order_global_groups(members: &mut [String], groups: &[RawProxyGroup]) {
+    if groups.is_empty() || groups.iter().any(|g| g.name == "GLOBAL") {
+        return;
+    }
+    let ranks: HashMap<_, _> = groups
+        .iter()
+        .enumerate()
+        .map(|(rank, group)| (group.name.as_str(), rank))
+        .collect();
+    let mut slots = Vec::new();
+    let mut ordered = Vec::new();
+    for (slot, name) in members.iter_mut().enumerate() {
+        if let Some(&rank) = ranks.get(name.as_str()) {
+            slots.push(slot);
+            ordered.push((rank, std::mem::take(name)));
+        }
+    }
+    ordered.sort_unstable_by_key(|&(rank, _)| rank);
+    for (slot, (_, name)) in slots.into_iter().zip(ordered) {
+        members[slot] = name;
+    }
+}
+
 impl ProxyInfo {
+    fn for_route(state: &AppState, proxy: &Arc<dyn meow_common::Proxy>, provider: &str) -> Self {
+        let mut info = Self::from_proxy(proxy, provider);
+        if !provider.is_empty() || info.name != "GLOBAL" {
+            return info;
+        }
+        if let Some(members) = info.all.as_mut() {
+            let raw = state.raw_config.read();
+            order_global_groups(members, raw.proxy_groups.as_deref().unwrap_or_default());
+        }
+        info
+    }
+
     /// `provider` names the proxy-provider `proxy` was read from; pass `""`
     /// for route-table entries, which never come from one.
     fn from_proxy(proxy: &Arc<dyn meow_common::Proxy>, provider: &str) -> Self {
@@ -911,7 +948,7 @@ async fn get_proxies(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse
     let route = state.tunnel.route_snapshot();
     let mut result = std::collections::HashMap::new();
     for (name, proxy) in route.proxies.iter() {
-        result.insert(name.to_string(), ProxyInfo::from_proxy(proxy, ""));
+        result.insert(name.to_string(), ProxyInfo::for_route(&state, proxy, ""));
     }
     Json(ProxiesResponse { proxies: result })
 }
@@ -958,7 +995,7 @@ async fn get_proxy(State(state): State<Arc<AppState>>, Path(name): Path<String>)
     let Some((proxy, provider)) = find_proxy(&state, &route.proxies, &name) else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
-    Json(ProxyInfo::from_proxy(&proxy, &provider)).into_response()
+    Json(ProxyInfo::for_route(&state, &proxy, &provider)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1015,7 +1052,7 @@ async fn get_groups(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse>
         .proxies
         .iter()
         .filter(|(_, proxy)| proxy.members().is_some())
-        .map(|(name, proxy)| (name.to_string(), ProxyInfo::from_proxy(proxy, "")))
+        .map(|(name, proxy)| (name.to_string(), ProxyInfo::for_route(&state, proxy, "")))
         .collect();
     Json(ProxiesResponse { proxies })
 }
@@ -1024,7 +1061,7 @@ async fn get_group(State(state): State<Arc<AppState>>, Path(name): Path<String>)
     let route = state.tunnel.route_snapshot();
     match route.proxies.get(name.as_str()) {
         Some(proxy) if proxy.members().is_some() => {
-            Json(ProxyInfo::from_proxy(proxy, "")).into_response()
+            Json(ProxyInfo::for_route(&state, proxy, "")).into_response()
         }
         _ => msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     }
