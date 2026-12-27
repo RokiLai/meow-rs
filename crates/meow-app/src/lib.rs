@@ -7,6 +7,7 @@
 
 #[cfg(any(target_os = "linux", test))]
 pub mod arp;
+pub mod direct_learner;
 pub mod geodata_fetch;
 pub mod log_sanitizer;
 pub mod memory_reclaim;

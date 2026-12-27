@@ -1245,6 +1245,9 @@ pub struct RawConfig {
     /// a silent relay then has no timer of its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tcp_idle_timeout: Option<u64>,
+    /// Built-in event-driven direct-IP learner for Linux nftables routers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_learner: Option<meow_common::DirectLearnerConfig>,
     /// No top-level `firewall` key exists — captured only to warn on the
     /// plausible mistake (`firewall:` belongs on a `listeners:` tproxy
     /// entry, issue #563).

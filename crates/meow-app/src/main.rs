@@ -1324,6 +1324,9 @@ async fn run(
     tunnel.set_mode(config.general.mode);
     tunnel.set_connection_notes(config.general.connection_notes);
     tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
+    if let Some(learner_cfg) = config.raw.direct_learner.clone().filter(|c| c.enable) {
+        tunnel.set_direct_learner(meow_app::direct_learner::DirectLearner::start(learner_cfg));
+    }
     // `find-process-mode` — install before dispatch starts: the cell is
     // shared with the traffic ledger's app lookup (issue #974). `-t`
     // validation never reaches here; PUT/PATCH re-assert at commit.

@@ -684,6 +684,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/logbook",
             get(crate::logbook::get_logbook).delete(crate::logbook::clear_logbook),
         )
+        .route("/direct-learner", get(get_direct_learner))
         .route(
             "/memory",
             get(get_memory).on(MethodFilter::CONNECT, get_memory),
@@ -2118,6 +2119,12 @@ struct ProxyTotals {
 /// groups that carried a chained outbound's hop (counted once in the
 /// totals); a proxy stays listed after a reload removes it. Empty `proxies`
 /// when the tunnel runs headless.
+async fn get_direct_learner(
+    State(state): State<Arc<AppState>>,
+) -> Json<meow_common::DirectLearnerSnapshot> {
+    Json(state.tunnel.direct_learner_snapshot())
+}
+
 async fn get_statistics(State(state): State<Arc<AppState>>) -> Json<StatisticsResponse> {
     let stats = state.tunnel.statistics();
     let (upload_total, download_total) = stats.snapshot();

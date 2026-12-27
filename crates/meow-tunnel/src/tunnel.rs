@@ -261,6 +261,8 @@ pub struct TunnelInner {
     /// per relay setup; relays already in flight keep the bound they
     /// started with (same per-connection semantics as every per-conn knob).
     tcp_idle_timeout: AtomicU64,
+    /// Optional built-in direct-IP learner notified on `DIRECT`-routed flows.
+    direct_learner: RwLock<Option<Arc<dyn meow_common::DirectLearnerSink>>>,
 }
 
 /// Which configuration surface owns a stored [`TunHandle`]: the
@@ -404,6 +406,31 @@ impl TunnelInner {
         match self.tcp_idle_timeout.load(Ordering::Relaxed) {
             0 => None,
             secs => Some(std::time::Duration::from_secs(secs)),
+        }
+    }
+
+    /// Notify the optional direct-IP learner when a flow resolves to `DIRECT`.
+    pub(crate) fn observe_direct_route(
+        &self,
+        metadata: &Metadata,
+        rule_name: &str,
+        adapter: &dyn ProxyAdapter,
+    ) {
+        if adapter.adapter_type() != AdapterType::Direct
+            && !adapter.name().eq_ignore_ascii_case("DIRECT")
+        {
+            return;
+        }
+        let Some(ip) = metadata.dst_ip else {
+            return;
+        };
+        if let Some(learner) = self.direct_learner.read().as_ref() {
+            learner.observe(
+                ip,
+                &metadata.host,
+                rule_name,
+                metadata.conn_type == meow_common::ConnType::TProxy,
+            );
         }
     }
 
@@ -1980,6 +2007,7 @@ impl Tunnel {
                 udp_flush: tokio::sync::watch::Sender::new(0),
                 connection_notes: AtomicBool::new(false),
                 tcp_idle_timeout: AtomicU64::new(0),
+                direct_learner: RwLock::new(None),
             }),
         }
     }
@@ -2063,6 +2091,19 @@ impl Tunnel {
     /// after the call; no session flush or rule rebuild rides with it.
     pub fn set_process_lookup_mode(&self, mode: ProcessLookupMode) {
         self.inner.process_policy.set(mode);
+    }
+
+    pub fn set_direct_learner(&self, learner: Arc<dyn meow_common::DirectLearnerSink>) {
+        *self.inner.direct_learner.write() = Some(learner);
+    }
+
+    pub fn direct_learner_snapshot(&self) -> meow_common::DirectLearnerSnapshot {
+        self.inner
+            .direct_learner
+            .read()
+            .as_ref()
+            .map(|l| l.snapshot())
+            .unwrap_or_default()
     }
 
     /// The live `find-process-mode` currently installed.

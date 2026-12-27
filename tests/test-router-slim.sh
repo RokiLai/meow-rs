@@ -107,6 +107,7 @@ with tempfile.TemporaryDirectory() as folder, http.server.HTTPServer((loop,0), O
         assert len(api('/rules')['rules']) == 3
         assert 'connections' in api('/connections')
         assert 'enabled' in api('/logbook') and 'enabled' in api('/traffic/ledger')
+        assert api('/direct-learner')['enabled'] is False
         with socket.create_connection((loop,19090),5) as ws:
             key = base64.b64encode(os.urandom(16)).decode()
             ws.sendall((f'GET /connections?interval=1000 HTTP/1.1\r\nHost: {loop}:19090\r\n'

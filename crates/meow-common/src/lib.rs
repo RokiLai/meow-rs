@@ -31,6 +31,7 @@ pub mod conn;
 pub mod conn_notes;
 pub mod controller_file;
 pub mod dial;
+pub mod direct_learner;
 pub mod dns_mode;
 pub mod error;
 pub mod fs_util;
@@ -75,6 +76,9 @@ pub use conn::{
     WriteBytes,
 };
 pub use dial::{with_dial_timeout, DIAL_TIMEOUT};
+pub use direct_learner::{
+    DirectLearnerConfig, DirectLearnerEntry, DirectLearnerSink, DirectLearnerSnapshot,
+};
 pub use dns_mode::DnsMode;
 pub use error::{
     local_resource_limit, per_packet_payload_budget_error, rebuild_io_error_preserving_type,

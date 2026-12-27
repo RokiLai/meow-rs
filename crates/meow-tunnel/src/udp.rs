@@ -663,6 +663,7 @@ pub async fn handle_udp(
         MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
         UsingProxy::new(proxy.as_ref(), &metadata)
     );
+    tunnel.observe_direct_route(&metadata, &rule_name, proxy.as_ref());
 
     // Taken before the dial: a session dialled across a flush may sit on a
     // socket that predates the new outbound binding (issue #695).

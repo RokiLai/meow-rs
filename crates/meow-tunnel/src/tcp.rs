@@ -316,9 +316,12 @@ impl<'a> TcpAdmission<'a> {
             debug!("TCP routing setup invalidated by cold reload");
             return None;
         }
+        let rule_for_learner = rule.clone();
         let guard =
             ConnectionGuard::track_named(&self.inner.stats, metadata, rule, rule_payload, adapter);
         drop(generation);
+        self.inner
+            .observe_direct_route(metadata, &rule_for_learner, adapter);
         Some(guard)
     }
 
