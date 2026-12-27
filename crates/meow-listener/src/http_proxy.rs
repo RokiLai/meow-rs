@@ -180,6 +180,7 @@ async fn handle_http_inner(
 
     let method = request.method;
     let target = request.target;
+    let local_addr = stream.local_addr().ok();
 
     if method.eq_ignore_ascii_case("CONNECT") {
         // HTTPS CONNECT
@@ -187,6 +188,14 @@ async fn handle_http_inner(
         if !meow_common::is_valid_host(host) {
             write_bad_request(&mut stream).await?;
             return Err(format!("CONNECT target {target:?} is not host:port").into());
+        }
+        if is_self_loop_target(host, port, local_addr, in_port) {
+            warn!(
+                "HTTP proxy refused self-loop CONNECT from {} to {}:{} (in_port={})",
+                src_addr, host, port, in_port
+            );
+            write_loop_detected(&mut stream).await?;
+            return Err(format!("self-loop CONNECT target {host}:{port}").into());
         }
 
         let mut metadata = Metadata {
@@ -270,6 +279,14 @@ async fn handle_http_inner(
         if !meow_common::is_valid_host(host) {
             write_bad_request(&mut stream).await?;
             return Err(format!("request target {url:?} has no valid host").into());
+        }
+        if is_self_loop_target(host, port, local_addr, in_port) {
+            warn!(
+                "HTTP proxy refused self-loop {} from {} to {}:{} (in_port={})",
+                method, src_addr, host, port, in_port
+            );
+            write_loop_detected(&mut stream).await?;
+            return Err(format!("self-loop HTTP target {host}:{port}").into());
         }
 
         let mut metadata = Metadata {
@@ -1965,6 +1982,52 @@ async fn write_bad_gateway(stream: &mut TcpStream) -> io::Result<()> {
         .await
 }
 
+async fn write_loop_detected(stream: &mut TcpStream) -> io::Result<()> {
+    stream
+        .write_all(
+            b"HTTP/1.1 508 Loop Detected\r\n\
+              Connection: close\r\n\
+              Content-Length: 0\r\n\r\n",
+        )
+        .await
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// Refuse HTTP proxy requests targeting this listener's own address/port so a
+/// misconfigured client or origin-form request (`GET /` with `Host: <proxy>`)
+/// cannot trigger an unbounded self-recursion loop until FD exhaustion.
+fn is_self_loop_target(
+    host: &str,
+    port: u16,
+    local_addr: Option<SocketAddr>,
+    in_port: u16,
+) -> bool {
+    let matches_port = port == in_port || local_addr.is_some_and(|addr| addr.port() == port);
+    if !matches_port {
+        return false;
+    }
+    let normalized = host.trim().trim_end_matches('.');
+    if normalized.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Some(target_ip) = host_to_ip(normalized).map(canonical_ip) else {
+        return false;
+    };
+    if target_ip.is_loopback() || target_ip.is_unspecified() {
+        return true;
+    }
+    local_addr.is_some_and(|addr| canonical_ip(addr.ip()) == target_ip)
+}
+
 /// Parse an HTTP host token as an IP literal, returning `Some(ip)` when it is
 /// one. Strips the surrounding brackets of an IPv6 literal (`[2606:..]`) so it
 /// parses; returns `None` for hostnames, which are resolved later by the
@@ -2542,5 +2605,66 @@ mod tests {
             ),
             "expected post-sniff overridden host in plain-HTTP warn log, got: {logs}"
         );
+    }
+
+    #[test]
+    fn self_loop_guard_detects_loopback_localhost_and_listener_ip() {
+        let local_lan: SocketAddr = "192.168.31.1:7890".parse().unwrap();
+        let local_v4_mapped: SocketAddr = "[::ffff:192.168.31.1]:7890".parse().unwrap();
+
+        assert!(is_self_loop_target("127.0.0.1", 7890, Some(local_lan), 7890));
+        assert!(is_self_loop_target("[::1]", 7890, Some(local_lan), 7890));
+        assert!(is_self_loop_target("localhost", 7890, Some(local_lan), 7890));
+        assert!(is_self_loop_target("LOCALHOST.", 7890, Some(local_lan), 7890));
+        assert!(is_self_loop_target("0.0.0.0", 7890, Some(local_lan), 7890));
+        assert!(is_self_loop_target("192.168.31.1", 7890, Some(local_lan), 7890));
+        assert!(is_self_loop_target("192.168.31.1", 7890, Some(local_v4_mapped), 7890));
+
+        // Different ports on loopback or LAN IP must remain allowed.
+        assert!(!is_self_loop_target("127.0.0.1", 19090, Some(local_lan), 7890));
+        assert!(!is_self_loop_target("192.168.31.1", 80, Some(local_lan), 7890));
+        // Remote hosts on port 7890 must remain allowed.
+        assert!(!is_self_loop_target("example.com", 7890, Some(local_lan), 7890));
+        assert!(!is_self_loop_target("192.168.31.2", 7890, Some(local_lan), 7890));
+    }
+
+    #[tokio::test]
+    async fn handle_http_rejects_self_loop_connect_and_plain_requests() {
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            false,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        for req_template in [
+            "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+            "CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+            "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let req = req_template.replace("{port}", &port.to_string());
+            let (mut client, (server, src_addr)) = tokio::join!(
+                async { TcpStream::connect(("127.0.0.1", port)).await.unwrap() },
+                async { listener.accept().await.unwrap() },
+            );
+            let (_, resp) = tokio::join!(
+                handle_http(&tunnel, server, src_addr, None, None, "http", port, None),
+                async {
+                    client.write_all(req.as_bytes()).await.unwrap();
+                    let mut buf = Vec::new();
+                    client.read_to_end(&mut buf).await.unwrap();
+                    String::from_utf8(buf).unwrap()
+                }
+            );
+            assert!(
+                resp.starts_with("HTTP/1.1 508 Loop Detected\r\n"),
+                "expected 508 Loop Detected for `{req:?}`, got: {resp:?}"
+            );
+        }
     }
 }
